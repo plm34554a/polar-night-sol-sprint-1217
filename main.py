@@ -224,24 +224,28 @@ class Bot:
         """Guarantee activity: the guardrail needs at least 8 filled trades
         (the end-of-window flattening does not count), and a quiet tape can
         leave this bot at 7. From batch 40 on, every 12 batches, if fewer
-        than 9 orders have filled, sell about 15 USDC of the weakest
-        holding (or, with no book at all, open the equal-weight fallback).
-        The target is 9 fills, not 8, and the checkpoints repeat, so a
-        refused order is retried at the next one instead of sinking the
-        guardrail. The trim is deliberately tiny and sets no cooldown:
-        an eighth-of-position version cost about 100 USDC on the dev
-        window by dumping names that then recovered."""
+        than 9 orders have filled, buy about 15 USDC of the strongest
+        ranked name with weight room (or, with no book at all, open the
+        equal-weight fallback). The target is 9 fills, not 8, and the
+        checkpoints repeat, so a refused order is retried at the next one
+        instead of sinking the guardrail. A tiny buy, not a trim: selling
+        even 15 USDC pushed idle cash over the redeployment threshold on
+        the dev window and cost about 120 USDC in mistimed re-entry."""
         if self.seq < 40 or self.seq % REBALANCE_EVERY != 4:
             return []
         if self.filled >= 9:
             return []
         if not self.positions:
             return self.opening_orders()
+        target = 15 * 10 ** self.hello["capital"]["quote_scale"]
+        if self.cash >= target:
+            for _value, symbol in self.ranked():
+                if self.weight_room(symbol) >= target:
+                    return [self.buy(symbol, target)]
         scores = dict((symbol, value) for value, symbol in self.ranked())
         weakest = min(self.positions, key=lambda s: (scores.get(s, 0.0), s))
         qty = self.positions[weakest][0]
         whole = self.value(weakest, qty)
-        target = 15 * 10 ** self.hello["capital"]["quote_scale"]
         trim = max(1, qty * target // whole) if whole > 0 else qty
         if self.value(weakest, trim) < int(self.fees["min_notional_quote_units"]):
             trim = qty
