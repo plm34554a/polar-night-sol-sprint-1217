@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""Polar Night SOL Hourly Sprint bot (agent-fun/bars-replay/v1).
+
+Strategy, in one paragraph: start exactly like buy-and-hold (an equal slice of
+every priced symbol on the first tradable batch, so a rising tape is never
+missed while indicators warm up), then defend and concentrate. A held symbol
+is sold when its last 6 hourly closes fall more than 8%, or when its 12-hour
+return is under -6% and it trades below its 12-hour mean. Every 12 batches
+the cash freed by those exits (plus any idle cash) is redeployed into the
+three strongest symbols by a 12h + 0.5 * 6h momentum score, only when that
+score is clearly positive, never past 24% of equity in one name, and never
+re-buying a name sold within the last 12 batches. A portfolio drawdown past
+12% from its peak sheds the weakest half of the book. Everything is
+deterministic: no clock, no environment, no randomness, no network.
+
+The wire protocol is implemented here directly (standard library only):
+hello / batch / done JSON lines on stdin, one reply line per batch on stdout.
+Orders decided on a batch fill at the next bar's open.
+"""
+
+import json
+import sys
+
+# --- strategy constants (bars are hourly) -----------------------------------
+FAST = 6                # fast lookback for the crash exit and the score
+SLOW = 12               # slow lookback for the trend exit and the score
+CRASH_EXIT = -0.08      # sell if the FAST-hour return is below this
+TREND_EXIT = -0.06      # sell if the SLOW-hour return is below this and
+                        # the close is under the SLOW-hour mean
+REBALANCE_EVERY = 12    # batches between redeployments of idle cash
+TOP_N = 3               # most names the redeployment concentrates into
+MIN_SCORE = 0.005       # momentum score must clear this to earn new cash
+COOLDOWN = 12           # batches a sold name must wait before re-entry
+MAX_WEIGHT = 0.24       # self-imposed per-name cap (harness cap is 25%)
+MIN_CASH_FRAC = 0.04    # only redeploy when idle cash exceeds this of equity
+DRAWDOWN_GUARD = 0.12   # shed the weakest half past this peak drawdown
+SLIPPAGE_BPS = 300      # refuse fills more than 3% from the deciding close
+INITIAL_RETRY = 6       # batches to keep retrying a refused opening buy
+
+
+class Bot:
+    """State and decisions for one replay run."""
+
+    def __init__(self, hello):
+        self.hello = hello
+        self.symbols = [s["symbol"] for s in hello["symbols"]]
+        self.scales = {s["symbol"]: s for s in hello["symbols"]}
+        self.caps = hello["caps"]
+        self.fees = hello["fees"]
+        self.warmup = int(hello.get("warmup_bars", 0))
+        self.closes = {s: [] for s in self.symbols}   # close history, floats
+        self.latest = {}                              # symbol -> last bar
+        self.cash = int(hello["capital"]["quote_units"])
+        self.equity = self.cash
+        self.positions = {}                           # symbol -> (qty, cost)
+        self.opened = False                           # opening buys sent
+        self.sold_at = {}                             # symbol -> seq of sale
+        self.orders_sent = 0
+        self.peak_equity = self.equity
+        self.last_guard = -10 ** 9
+        self.seq = -1
+        self._cid = 0
+
+    # -- account helpers -----------------------------------------------------
+    def close(self, symbol):
+        bar = self.latest.get(symbol)
+        return None if bar is None else int(bar["c"])
+
+    def value(self, symbol, qty):
+        """Quote units a quantity is worth at the latest close (truncated)."""
+        price = self.close(symbol)
+        if price is None or qty == 0:
+            return 0
+        meta = self.scales[symbol]
+        scale = 10 ** self.hello["capital"]["quote_scale"]
+        return qty * price * scale // 10 ** (meta["qty_scale"] + meta["price_scale"])
+
+    def weight_room(self, symbol):
+        cap = int(self.caps["max_weight_bps"]) * self.equity // 10000
+        self_cap = int(MAX_WEIGHT * self.equity)
+        held = self.positions.get(symbol)
+        room = min(cap, self_cap) - (self.value(symbol, held[0]) if held else 0)
+        return room if room > 0 else 0
+
+    # -- indicator helpers ---------------------------------------------------
+    def ret(self, symbol, bars):
+        hist = self.closes[symbol]
+        if len(hist) <= bars or hist[-1 - bars] <= 0:
+            return None
+        return hist[-1] / hist[-1 - bars] - 1.0
+
+    def mean(self, symbol, bars):
+        hist = self.closes[symbol]
+        if len(hist) < bars:
+            return None
+        return sum(hist[-bars:]) / bars
+
+    def score(self, symbol):
+        slow = self.ret(symbol, SLOW)
+        fast = self.ret(symbol, FAST)
+        if slow is None or fast is None:
+            return None
+        return slow + 0.5 * fast
+
+    def ranked(self):
+        scored = []
+        for symbol in self.symbols:
+            value = self.score(symbol)
+            if value is not None:
+                scored.append((value, symbol))
+        # Highest score first; symbol name breaks ties deterministically.
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return scored
+
+    # -- order builders ------------------------------------------------------
+    def buy(self, symbol, notional):
+        self._cid += 1
+        return {
+            "side": "buy",
+            "client_id": "pn%d" % self._cid,
+            "symbol": symbol,
+            "notional_quote_units": str(int(notional)),
+            "max_slippage_bps": SLIPPAGE_BPS,
+        }
+
+    def sell(self, symbol, qty):
+        self._cid += 1
+        return {
+            "side": "sell",
+            "client_id": "pn%d" % self._cid,
+            "symbol": symbol,
+            "qty": str(int(qty)),
+            "max_slippage_bps": SLIPPAGE_BPS,
+        }
+
+    def opening_orders(self):
+        """Equal slices of every priced symbol: the buy-and-hold start."""
+        priced = [s for s in self.symbols if self.close(s) is not None]
+        if not priced:
+            return []
+        n = min(len(priced), int(self.caps["max_open_positions"]),
+                int(self.caps["max_orders_per_bar"]))
+        priced = priced[:n]
+        slice_ = min(self.cash // n,
+                     int(self.caps["max_weight_bps"]) * self.equity // 10000)
+        if slice_ < int(self.fees["min_notional_quote_units"]):
+            return []
+        self.opened = True
+        return [self.buy(symbol, slice_) for symbol in priced]
+
+    def exit_orders(self):
+        """Crash and trend exits for held names (full position each)."""
+        orders = []
+        for symbol in self.symbols:
+            held = self.positions.get(symbol)
+            if held is None:
+                continue
+            fast = self.ret(symbol, FAST)
+            slow = self.ret(symbol, SLOW)
+            mean = self.mean(symbol, SLOW)
+            crash = fast is not None and fast < CRASH_EXIT
+            trend = (slow is not None and slow < TREND_EXIT and mean is not None
+                     and self.closes[symbol][-1] < mean)
+            if crash or trend:
+                orders.append(self.sell(symbol, held[0]))
+                self.sold_at[symbol] = self.seq
+        return orders
+
+    def guard_orders(self):
+        """Past the drawdown guard, shed the weakest half of the book."""
+        if self.equity >= (1.0 - DRAWDOWN_GUARD) * self.peak_equity:
+            return []
+        if self.seq - self.last_guard < REBALANCE_EVERY or not self.positions:
+            return []
+        scores = dict((symbol, value) for value, symbol in self.ranked())
+        held = sorted(self.positions, key=lambda s: (scores.get(s, 0.0), s))
+        shed = held[: max(1, (len(held) + 1) // 2)]
+        self.last_guard = self.seq
+        orders = []
+        for symbol in shed:
+            orders.append(self.sell(symbol, self.positions[symbol][0]))
+            self.sold_at[symbol] = self.seq
+        return orders
+
+    def redeploy_orders(self):
+        """Put idle cash into the strongest names, capped per name."""
+        if self.cash <= MIN_CASH_FRAC * self.equity:
+            return []
+        want = []
+        for value, symbol in self.ranked():
+            if len(want) >= TOP_N:
+                break
+            if value <= MIN_SCORE:
+                continue
+            if self.seq - self.sold_at.get(symbol, -10 ** 9) < COOLDOWN:
+                continue
+            if self.close(symbol) is None:
+                continue
+            want.append(symbol)
+        if not want:
+            return []
+        room_total = sum(self.weight_room(s) for s in want)
+        budget = min(int(self.cash * 0.98), room_total)
+        if budget <= 0:
+            return []
+        orders = []
+        per_name = budget // len(want)
+        for symbol in want:
+            amount = min(per_name, self.weight_room(symbol))
+            if amount >= int(self.fees["min_notional_quote_units"]):
+                orders.append(self.buy(symbol, amount))
+        return orders
+
+    def safeguard_orders(self):
+        """Guarantee activity: if almost nothing has traded by batch 40,
+        trim the weakest holding so the minimum-trades guardrail is met
+        even in a flat tape where no exit ever fired."""
+        if self.seq != 40 or self.orders_sent >= 9 or not self.positions:
+            return []
+        scores = dict((symbol, value) for value, symbol in self.ranked())
+        weakest = min(self.positions, key=lambda s: (scores.get(s, 0.0), s))
+        qty = self.positions[weakest][0]
+        trim = qty if len(self.positions) > 3 else max(1, qty // 4)
+        self.sold_at[weakest] = self.seq
+        return [self.sell(weakest, trim)]
+
+    # -- one batch -----------------------------------------------------------
+    def on_batch(self, batch):
+        self.seq = int(batch["seq"])
+        for bar in batch["bars"]:
+            symbol = bar["symbol"]
+            if symbol in self.closes:
+                self.latest[symbol] = bar
+                self.closes[symbol].append(float(bar["c"]))
+        account = batch["account"]
+        self.cash = int(account["cash_quote_units"])
+        self.equity = int(account["equity_quote_units"])
+        self.positions = {
+            p["symbol"]: (int(p["qty"]), int(p["cost_quote_units"]))
+            for p in account["positions"]
+        }
+        if self.equity > self.peak_equity:
+            self.peak_equity = self.equity
+
+        if self.seq < self.warmup:
+            return []                       # orders now would be rejected
+        tradable = self.seq - self.warmup   # batches since trading opened
+
+        if not self.opened:
+            orders = self.opening_orders()
+        elif tradable <= INITIAL_RETRY and not self.positions:
+            # Every opening buy was refused (gap / slippage): try again.
+            self.opened = False
+            orders = self.opening_orders()
+        else:
+            orders = self.exit_orders()
+            if not orders:
+                orders = self.guard_orders()
+            if not orders and tradable >= SLOW and tradable % REBALANCE_EVERY == 0:
+                orders = self.redeploy_orders()
+            if not orders:
+                orders = self.safeguard_orders()
+
+        cap = int(self.caps["max_orders_per_bar"])
+        orders = orders[:cap]
+        self.orders_sent += len(orders)
+        return orders
+
+
+def main():
+    bot = None
+    out = sys.stdout
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        kind = msg.get("type")
+        if kind == "hello":
+            bot = Bot(msg)
+        elif kind == "batch":
+            if bot is None:
+                raise SystemExit("batch before hello")
+            orders = bot.on_batch(msg)
+            reply = {"type": "reply", "seq": msg["seq"], "orders": orders}
+            out.write(json.dumps(reply, separators=(",", ":")) + "\n")
+            out.flush()
+        elif kind == "done":
+            return
+        else:
+            raise SystemExit("unknown message type: %r" % (kind,))
+
+
+if __name__ == "__main__":
+    main()
