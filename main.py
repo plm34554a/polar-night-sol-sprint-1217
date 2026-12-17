@@ -59,6 +59,7 @@ class Bot:
         self.opened = False                           # opening buys sent
         self.sold_at = {}                             # symbol -> seq of sale
         self.orders_sent = 0
+        self.filled = 0                 # fills the harness has reported
         self.peak_equity = self.equity
         self.last_guard = -10 ** 9
         self.seq = -1
@@ -220,17 +221,24 @@ class Bot:
         return orders
 
     def safeguard_orders(self):
-        """Guarantee activity: if almost nothing has traded by batch 40,
-        trim the weakest holding so the minimum-trades guardrail is met
-        even in a flat tape where no exit ever fired."""
-        if self.seq != 40 or self.orders_sent >= 9:
+        """Guarantee activity: the guardrail needs at least 8 filled trades
+        (the end-of-window flattening does not count), and a quiet tape can
+        leave this bot at 7. From batch 40 on, every 12 batches, if fewer
+        than 10 orders have filled, trim a quarter of the weakest holding
+        (or, with no book at all, open the equal-weight fallback). The
+        target is 10 fills, not 8, so a refused order cannot sink it."""
+        if self.seq < 40 or self.seq % REBALANCE_EVERY != 4:
+            return []
+        if self.filled >= 10:
             return []
         if not self.positions:
             return self.opening_orders()
         scores = dict((symbol, value) for value, symbol in self.ranked())
         weakest = min(self.positions, key=lambda s: (scores.get(s, 0.0), s))
         qty = self.positions[weakest][0]
-        trim = qty if len(self.positions) > 3 else max(1, qty // 4)
+        trim = max(1, qty // 4)
+        if self.value(weakest, trim) < int(self.fees["min_notional_quote_units"]):
+            trim = qty
         self.sold_at[weakest] = self.seq
         return [self.sell(weakest, trim)]
 
@@ -242,6 +250,8 @@ class Bot:
             if symbol in self.closes:
                 self.latest[symbol] = bar
                 self.closes[symbol].append(float(bar["c"]))
+        self.filled += sum(1 for f in batch.get("fills", [])
+                           if f.get("status") == "filled")
         account = batch["account"]
         self.cash = int(account["cash_quote_units"])
         self.equity = int(account["equity_quote_units"])
@@ -265,8 +275,11 @@ class Bot:
             orders = self.guard_orders()
         if not orders and tradable % REBALANCE_EVERY == 0:
             orders = self.redeploy_orders()
-        if not orders:
-            orders = self.safeguard_orders()
+        # The safeguard appends rather than replaces: a rebalance batch
+        # must not be able to crowd out the minimum-trades guarantee.
+        for extra in self.safeguard_orders():
+            if all(o["symbol"] != extra["symbol"] for o in orders):
+                orders.append(extra)
 
         cap = int(self.caps["max_orders_per_bar"])
         orders = orders[:cap]
