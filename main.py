@@ -224,19 +224,21 @@ class Bot:
         """Guarantee activity: the guardrail needs at least 8 filled trades
         (the end-of-window flattening does not count), and a quiet tape can
         leave this bot at 7. From batch 40 on, every 12 batches, if fewer
-        than 10 orders have filled, trim a quarter of the weakest holding
+        than 9 orders have filled, trim an eighth of the weakest holding
         (or, with no book at all, open the equal-weight fallback). The
-        target is 10 fills, not 8, so a refused order cannot sink it."""
+        target is 9 fills, not 8, and the checkpoints repeat, so a refused
+        order is retried at the next one instead of sinking the guardrail;
+        the trim is kept small so it barely disturbs the book."""
         if self.seq < 40 or self.seq % REBALANCE_EVERY != 4:
             return []
-        if self.filled >= 10:
+        if self.filled >= 9:
             return []
         if not self.positions:
             return self.opening_orders()
         scores = dict((symbol, value) for value, symbol in self.ranked())
         weakest = min(self.positions, key=lambda s: (scores.get(s, 0.0), s))
         qty = self.positions[weakest][0]
-        trim = max(1, qty // 4)
+        trim = max(1, qty // 8)
         if self.value(weakest, trim) < int(self.fees["min_notional_quote_units"]):
             trim = qty
         self.sold_at[weakest] = self.seq
