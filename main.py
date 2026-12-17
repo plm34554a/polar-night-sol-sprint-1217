@@ -224,11 +224,13 @@ class Bot:
         """Guarantee activity: the guardrail needs at least 8 filled trades
         (the end-of-window flattening does not count), and a quiet tape can
         leave this bot at 7. From batch 40 on, every 12 batches, if fewer
-        than 9 orders have filled, trim an eighth of the weakest holding
-        (or, with no book at all, open the equal-weight fallback). The
-        target is 9 fills, not 8, and the checkpoints repeat, so a refused
-        order is retried at the next one instead of sinking the guardrail;
-        the trim is kept small so it barely disturbs the book."""
+        than 9 orders have filled, sell about 15 USDC of the weakest
+        holding (or, with no book at all, open the equal-weight fallback).
+        The target is 9 fills, not 8, and the checkpoints repeat, so a
+        refused order is retried at the next one instead of sinking the
+        guardrail. The trim is deliberately tiny and sets no cooldown:
+        an eighth-of-position version cost about 100 USDC on the dev
+        window by dumping names that then recovered."""
         if self.seq < 40 or self.seq % REBALANCE_EVERY != 4:
             return []
         if self.filled >= 9:
@@ -238,11 +240,12 @@ class Bot:
         scores = dict((symbol, value) for value, symbol in self.ranked())
         weakest = min(self.positions, key=lambda s: (scores.get(s, 0.0), s))
         qty = self.positions[weakest][0]
-        trim = max(1, qty // 8)
+        whole = self.value(weakest, qty)
+        target = 15 * 10 ** self.hello["capital"]["quote_scale"]
+        trim = max(1, qty * target // whole) if whole > 0 else qty
         if self.value(weakest, trim) < int(self.fees["min_notional_quote_units"]):
             trim = qty
-        self.sold_at[weakest] = self.seq
-        return [self.sell(weakest, trim)]
+        return [self.sell(weakest, min(trim, qty))]
 
     # -- one batch -----------------------------------------------------------
     def on_batch(self, batch):
