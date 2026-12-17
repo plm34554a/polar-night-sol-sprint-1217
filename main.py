@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Polar Night SOL Hourly Sprint bot (agent-fun/bars-replay/v1).
 
-Strategy, in one paragraph: start exactly like buy-and-hold (an equal slice of
-every priced symbol on the first tradable batch, so a rising tape is never
-missed while indicators warm up), then defend and concentrate. A held symbol
-is sold when its last 6 hourly closes fall more than 8%, or when its 12-hour
-return is under -6% and it trades below its 12-hour mean. Every 12 batches
-the cash freed by those exits (plus any idle cash) is redeployed into the
-three strongest symbols by a 12h + 0.5 * 6h momentum score, only when that
-score is clearly positive, never past 24% of equity in one name, and never
-re-buying a name sold within the last 12 batches. A portfolio drawdown past
-12% from its peak sheds the weakest half of the book. Everything is
-deterministic: no clock, no environment, no randomness, no network.
+Strategy, in one paragraph: hold cash for the first 12 hourly bars while a
+momentum ranking forms, then concentrate into the four strongest symbols by
+a 12h + 0.5 * 6h momentum score (only names scoring above zero, filled
+strongest-first, never past 24% of equity in one name). A held symbol is
+sold when its last 6 hourly closes fall more than 5%, or when its 12-hour
+return is under -4% and it trades below its 12-hour mean; freed cash is
+redeployed at the next 12-batch rebalance, never re-buying a name sold
+within the last 12 batches. A portfolio drawdown past 12% from its peak
+sheds the weakest half of the book, and a flat tape that never produced a
+signal still trades by batch 40 so the minimum-trades guardrail is met.
+Everything is deterministic: no clock, no environment, no randomness, no
+network. (An equal-weight opening like buy-and-hold was tested first on the
+dev window and discarded: it trailed buy-and-hold after fees, while this
+rotation beat it on the dev window and on most rolling 72-bar windows.)
 
 The wire protocol is implemented here directly (standard library only):
 hello / batch / done JSON lines on stdin, one reply line per batch on stdout.
@@ -24,12 +27,12 @@ import sys
 # --- strategy constants (bars are hourly) -----------------------------------
 FAST = 6                # fast lookback for the crash exit and the score
 SLOW = 12               # slow lookback for the trend exit and the score
-CRASH_EXIT = -0.08      # sell if the FAST-hour return is below this
-TREND_EXIT = -0.06      # sell if the SLOW-hour return is below this and
+CRASH_EXIT = -0.05      # sell if the FAST-hour return is below this
+TREND_EXIT = -0.04      # sell if the SLOW-hour return is below this and
                         # the close is under the SLOW-hour mean
 REBALANCE_EVERY = 12    # batches between redeployments of idle cash
-TOP_N = 3               # most names the redeployment concentrates into
-MIN_SCORE = 0.005       # momentum score must clear this to earn new cash
+TOP_N = 4               # most names the redeployment concentrates into
+MIN_SCORE = 0.0         # momentum score must clear this to earn new cash
 COOLDOWN = 12           # batches a sold name must wait before re-entry
 MAX_WEIGHT = 0.24       # self-imposed per-name cap (harness cap is 25%)
 MIN_CASH_FRAC = 0.04    # only redeploy when idle cash exceeds this of equity
@@ -134,7 +137,10 @@ class Bot:
         }
 
     def opening_orders(self):
-        """Equal slices of every priced symbol: the buy-and-hold start."""
+        """Equal slices of every priced symbol. Only a fallback for a tape
+        so flat that no momentum signal ever fired (see safeguard_orders):
+        it guarantees the minimum-trades guardrail instead of sitting in
+        cash for the whole window."""
         priced = [s for s in self.symbols if self.close(s) is not None]
         if not priced:
             return []
@@ -199,24 +205,28 @@ class Bot:
             want.append(symbol)
         if not want:
             return []
-        room_total = sum(self.weight_room(s) for s in want)
-        budget = min(int(self.cash * 0.98), room_total)
-        if budget <= 0:
-            return []
+        # Fill the strongest name to its cap first, then the next: in a
+        # 72-bar window concentration in the leaders is the whole edge,
+        # and splitting evenly would leave the best name underweight.
+        budget = int(self.cash * 0.98)
         orders = []
-        per_name = budget // len(want)
         for symbol in want:
-            amount = min(per_name, self.weight_room(symbol))
+            amount = min(budget, self.weight_room(symbol))
             if amount >= int(self.fees["min_notional_quote_units"]):
                 orders.append(self.buy(symbol, amount))
+                budget -= amount
+            if budget < int(self.fees["min_notional_quote_units"]):
+                break
         return orders
 
     def safeguard_orders(self):
         """Guarantee activity: if almost nothing has traded by batch 40,
         trim the weakest holding so the minimum-trades guardrail is met
         even in a flat tape where no exit ever fired."""
-        if self.seq != 40 or self.orders_sent >= 9 or not self.positions:
+        if self.seq != 40 or self.orders_sent >= 9:
             return []
+        if not self.positions:
+            return self.opening_orders()
         scores = dict((symbol, value) for value, symbol in self.ranked())
         weakest = min(self.positions, key=lambda s: (scores.get(s, 0.0), s))
         qty = self.positions[weakest][0]
@@ -246,20 +256,17 @@ class Bot:
             return []                       # orders now would be rejected
         tradable = self.seq - self.warmup   # batches since trading opened
 
-        if not self.opened:
-            orders = self.opening_orders()
-        elif tradable <= INITIAL_RETRY and not self.positions:
-            # Every opening buy was refused (gap / slippage): try again.
-            self.opened = False
-            orders = self.opening_orders()
-        else:
-            orders = self.exit_orders()
-            if not orders:
-                orders = self.guard_orders()
-            if not orders and tradable >= SLOW and tradable % REBALANCE_EVERY == 0:
-                orders = self.redeploy_orders()
-            if not orders:
-                orders = self.safeguard_orders()
+        # No opening trade: the first deployment waits until a SLOW-bar
+        # momentum ranking exists (immediately, if a warm-up supplied the
+        # history), then repeats every REBALANCE_EVERY batches. Exits and
+        # the drawdown guard are checked on every batch in between.
+        orders = self.exit_orders()
+        if not orders:
+            orders = self.guard_orders()
+        if not orders and tradable % REBALANCE_EVERY == 0:
+            orders = self.redeploy_orders()
+        if not orders:
+            orders = self.safeguard_orders()
 
         cap = int(self.caps["max_orders_per_bar"])
         orders = orders[:cap]
